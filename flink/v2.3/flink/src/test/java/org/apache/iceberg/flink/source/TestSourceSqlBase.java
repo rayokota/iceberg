@@ -26,16 +26,23 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.types.Row;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TestHelpers;
 import org.apache.iceberg.data.GenericAppenderHelper;
+import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.RandomGenericData;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.flink.FlinkConfigOptions;
 import org.apache.iceberg.flink.TableLoader;
 import org.apache.iceberg.flink.TestFixtures;
+import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 
 /** Test other more advanced usage of SQL. They don't need to run for every file format. */
@@ -110,6 +117,35 @@ public abstract class TestSourceSqlBase extends TestSqlBase {
     results = run(Maps.newHashMap(), "where dt='2020-03-20'", "*");
     org.apache.iceberg.flink.TestHelpers.assertRecords(
         results, expectedRecords, TestFixtures.SCHEMA);
+  }
+
+  @Test
+  public void defaultValuesOfColumnsAddedAfterWrite() throws Exception {
+    Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+    Table table =
+        CATALOG_EXTENSION
+            .catalog()
+            .createTable(
+                TestFixtures.TABLE_IDENTIFIER,
+                schema,
+                PartitionSpec.unpartitioned(),
+                ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+
+    Record record = GenericRecord.create(schema);
+    record.setField("id", 1L);
+    new GenericAppenderHelper(table, FileFormat.PARQUET, temporaryFolder)
+        .appendToTable(Lists.newArrayList(record));
+
+    // the data file written above has none of these columns
+    table
+        .updateSchema()
+        .addRequiredColumn("required_with_default", Types.IntegerType.get(), Expressions.lit(5))
+        .addColumn("optional_with_default", Types.StringType.get(), Expressions.lit("a"))
+        .addColumn("optional_without_default", Types.StringType.get())
+        .commit();
+
+    assertThat(run(Maps.newHashMap(), "", "*")).containsExactly(Row.of(1L, 5, "a", null));
+    assertThat(run(Maps.newHashMap(), "", "required_with_default")).containsExactly(Row.of(5));
   }
 
   protected List<Row> run(

@@ -156,7 +156,7 @@ public class FlinkSchemaUtil {
     schema = TypeUtil.reassignDoc(schema, baseSchema);
 
     // fix types that can't be represented in Flink (UUID)
-    Schema fixedSchema = FlinkFixupTypes.fixup(schema, baseSchema);
+    Schema fixedSchema = reassignDefaults(FlinkFixupTypes.fixup(schema, baseSchema), baseSchema);
     if (flinkSchema.getPrimaryKey().isPresent()) {
       return freshIdentifierFieldIds(fixedSchema, flinkSchema.getPrimaryKey().get().getColumns());
     } else {
@@ -186,11 +186,58 @@ public class FlinkSchemaUtil {
     schema = TypeUtil.reassignDoc(schema, baseSchema);
 
     // fix types that can't be represented in Flink (UUID)
-    Schema fixedSchema = FlinkFixupTypes.fixup(schema, baseSchema);
+    Schema fixedSchema = reassignDefaults(FlinkFixupTypes.fixup(schema, baseSchema), baseSchema);
     return flinkSchema
         .getPrimaryKey()
         .map(pk -> freshIdentifierFieldIds(fixedSchema, pk.getColumns()))
         .orElse(fixedSchema);
+  }
+
+  /**
+   * Reassigns the default values of the base schema's fields to the fields with the same ids.
+   *
+   * <p>A schema converted from a Flink type has no default values, because Flink types cannot carry
+   * them. Without them, a reader cannot fill in a column that was added with a default value after
+   * a data file was written.
+   */
+  private static Schema reassignDefaults(Schema schema, Schema baseSchema) {
+    return new Schema(reassignDefaults(schema.asStruct(), baseSchema).asStructType().fields());
+  }
+
+  private static Type reassignDefaults(Type type, Schema baseSchema) {
+    if (type.isStructType()) {
+      List<Types.NestedField> fields = Lists.newArrayList();
+      for (Types.NestedField field : type.asStructType().fields()) {
+        Type fieldType = reassignDefaults(field.type(), baseSchema);
+        Types.NestedField.Builder builder = Types.NestedField.from(field).ofType(fieldType);
+        Types.NestedField baseField = baseSchema.findField(field.fieldId());
+        // a default value is only valid for the type it was defined for; the Flink type may differ
+        if (baseField != null && fieldType.equals(baseField.type())) {
+          builder
+              .withInitialDefault(baseField.initialDefaultLiteral())
+              .withWriteDefault(baseField.writeDefaultLiteral());
+        }
+
+        fields.add(builder.build());
+      }
+
+      return Types.StructType.of(fields);
+    } else if (type.isListType()) {
+      Types.ListType list = type.asListType();
+      Type elementType = reassignDefaults(list.elementType(), baseSchema);
+      return list.isElementOptional()
+          ? Types.ListType.ofOptional(list.elementId(), elementType)
+          : Types.ListType.ofRequired(list.elementId(), elementType);
+    } else if (type.isMapType()) {
+      Types.MapType map = type.asMapType();
+      Type keyType = reassignDefaults(map.keyType(), baseSchema);
+      Type valueType = reassignDefaults(map.valueType(), baseSchema);
+      return map.isValueOptional()
+          ? Types.MapType.ofOptional(map.keyId(), map.valueId(), keyType, valueType)
+          : Types.MapType.ofRequired(map.keyId(), map.valueId(), keyType, valueType);
+    }
+
+    return type;
   }
 
   /**

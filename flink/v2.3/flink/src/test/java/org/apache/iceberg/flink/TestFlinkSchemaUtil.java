@@ -40,6 +40,7 @@ import org.apache.flink.table.types.logical.TimestampType;
 import org.apache.flink.table.types.logical.VarBinaryType;
 import org.apache.flink.table.types.logical.VarCharType;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
 import org.apache.iceberg.types.Type;
@@ -422,6 +423,101 @@ public class TestFlinkSchemaUtil {
 
     assertThat(convertedSchema.asStruct()).isEqualTo(baseSchema.asStruct());
     assertThat(convertedSchema.identifierFieldIds()).containsExactly(101);
+  }
+
+  @Test
+  public void convertBasedOnIcebergSchemaKeepsDefaultValues() {
+    Schema baseSchema =
+        new Schema(
+            Types.NestedField.required(1, "id", Types.LongType.get()),
+            Types.NestedField.required("required_with_default")
+                .withId(2)
+                .ofType(Types.IntegerType.get())
+                .withInitialDefault(Expressions.lit(5))
+                .withWriteDefault(Expressions.lit(7))
+                .build(),
+            Types.NestedField.optional("optional_with_default")
+                .withId(3)
+                .ofType(Types.StringType.get())
+                .withInitialDefault(Expressions.lit("a"))
+                .build(),
+            Types.NestedField.optional(
+                4,
+                "struct",
+                Types.StructType.of(
+                    Types.NestedField.required("nested_with_default")
+                        .withId(5)
+                        .ofType(Types.DoubleType.get())
+                        .withInitialDefault(Expressions.lit(1.5D))
+                        .withWriteDefault(Expressions.lit(1.5D))
+                        .build())),
+            Types.NestedField.optional(
+                6,
+                "list",
+                Types.ListType.ofRequired(
+                    7,
+                    Types.StructType.of(
+                        Types.NestedField.optional("element_with_default")
+                            .withId(8)
+                            .ofType(Types.BooleanType.get())
+                            .withInitialDefault(Expressions.lit(true))
+                            .build()))),
+            Types.NestedField.optional(
+                9,
+                "map",
+                Types.MapType.ofOptional(
+                    10,
+                    11,
+                    Types.StringType.get(),
+                    Types.StructType.of(
+                        Types.NestedField.required("value_with_default")
+                            .withId(12)
+                            .ofType(Types.StringType.get())
+                            .withInitialDefault(Expressions.lit("b"))
+                            .build()))));
+
+    ResolvedSchema flinkSchema = FlinkSchemaUtil.toResolvedSchema(baseSchema);
+    Schema convertedSchema =
+        isTableSchema
+            ? FlinkSchemaUtil.convert(baseSchema, TableSchema.fromResolvedSchema(flinkSchema))
+            : FlinkSchemaUtil.convert(baseSchema, flinkSchema);
+
+    assertThat(convertedSchema.asStruct()).isEqualTo(baseSchema.asStruct());
+    assertThat(convertedSchema.findField("id").initialDefault()).isNull();
+    assertThat(convertedSchema.findField("id").writeDefault()).isNull();
+    assertThat(convertedSchema.findField("required_with_default").initialDefault()).isEqualTo(5);
+    assertThat(convertedSchema.findField("required_with_default").writeDefault()).isEqualTo(7);
+    assertThat(convertedSchema.findField("optional_with_default").initialDefault()).isEqualTo("a");
+    assertThat(convertedSchema.findField("optional_with_default").writeDefault()).isNull();
+    assertThat(convertedSchema.findField("struct.nested_with_default").initialDefault())
+        .isEqualTo(1.5D);
+    assertThat(convertedSchema.findField("struct.nested_with_default").writeDefault())
+        .isEqualTo(1.5D);
+    assertThat(convertedSchema.findField("list.element.element_with_default").initialDefault())
+        .isEqualTo(true);
+    assertThat(convertedSchema.findField("map.value.value_with_default").initialDefault())
+        .isEqualTo("b");
+  }
+
+  @Test
+  public void convertBasedOnIcebergSchemaSkipsDefaultValueOfAnotherType() {
+    assumeThat(isTableSchema).as("Run with a single schema kind only").isFalse();
+    Schema baseSchema =
+        new Schema(
+            Types.NestedField.optional("value")
+                .withId(1)
+                .ofType(Types.IntegerType.get())
+                .withInitialDefault(Expressions.lit(5))
+                .withWriteDefault(Expressions.lit(5))
+                .build());
+
+    // the Flink type is wider than the type the default value was defined for
+    ResolvedSchema flinkSchema = ResolvedSchema.of(Column.physical("value", DataTypes.BIGINT()));
+    Schema convertedSchema = FlinkSchemaUtil.convert(baseSchema, flinkSchema);
+
+    assertThat(convertedSchema.findField("value").type()).isEqualTo(Types.LongType.get());
+    assertThat(convertedSchema.findField("value").initialDefault()).isNull();
+    assertThat(convertedSchema.findField("value").writeDefault()).isNull();
   }
 
   @Test
